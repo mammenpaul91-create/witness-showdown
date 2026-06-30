@@ -1,0 +1,390 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Witness Showdown</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#cfe0dc}
+canvas{display:block;touch-action:none}
+#dev{position:fixed;top:4px;left:4px;color:#063;font:12px monospace;display:none;z-index:9;background:rgba(255,255,255,.6);padding:2px 4px}
+#verify{position:fixed;inset:0;display:none;background:rgba(62,40,18,.94);color:#fbeecb;font:16px/1.5 system-ui,sans-serif;padding:24px;box-sizing:border-box;overflow:auto}
+#verify h2{margin:8px 0 4px;font-size:22px;letter-spacing:1px}
+#verify label{display:block;margin-top:12px;font-size:13px;opacity:.85}
+#verify input{width:100%;max-width:320px;font-size:18px;padding:10px;border:none;border-radius:8px;box-sizing:border-box}
+#verify button{margin-top:16px;margin-right:10px;font-size:16px;font-weight:700;padding:12px 20px;border:none;border-radius:10px;background:#e8a33d;color:#3e2812}
+#vres{margin-top:14px;font-size:18px;font-weight:700;min-height:26px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas><div id="dev"></div>
+<div id="verify">
+  <h2 id="vtitle"></h2><div id="vhint" style="opacity:.8;font-size:14px"></div>
+  <label id="lname"></label><input id="vname" autocomplete="off">
+  <label id="lscore"></label><input id="vscore" inputmode="numeric" autocomplete="off">
+  <label id="lattempt"></label><input id="vattempt" inputmode="numeric" autocomplete="off">
+  <label id="lcode"></label><input id="vcode" autocomplete="off" style="text-transform:uppercase">
+  <div><button id="vcheck"></button><button id="vback"></button></div>
+  <div id="vres"></div>
+</div>
+<script type="module">
+import { STR, CONFIG } from "./strings.js";
+
+/* ---- verification code: FNV-1a -> base36, 5 chars ---- */
+function scoreCode(name, score, attempt) {
+  const s = String(name).trim().toLowerCase() + "|" + score + "|" + attempt + "|" + CONFIG.SALT;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(36).toUpperCase().padStart(5, "0").slice(-5);
+}
+
+/* ---- seeded RNG (visual only) ---- */
+let seed = 20260921;
+const params = new URLSearchParams(location.search);
+if (params.has("seed")) seed = +params.get("seed") || seed;
+function rng() { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }
+
+/* ---- assets ---- */
+const ASSET_FILES = {
+  niall: "./assets/rider_niall.png",
+  scott: "./assets/rider_scott.png",
+  mitchell: "./assets/rider_mitchell.png",
+  mammen: "./assets/rider_mammen.png",
+  bg: "./assets/bg_desert.png",
+  board: "./assets/board_sign.png",
+};
+const IMG = {}; let assetsMissing = [];
+function loadAssets() {
+  return Promise.all(Object.entries(ASSET_FILES).map(([k, src]) => new Promise(res => {
+    const im = new Image();
+    im.onload = () => { IMG[k] = im; res(); };
+    im.onerror = () => { assetsMissing.push(src); res(); };
+    im.src = src;
+  })));
+}
+
+/* ---- procedural audio ---- */
+let AC = null;
+function audio() { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === "suspended") AC.resume(); return AC; }
+function tone(freq, dur, type, gain, when = 0, slideTo = null) {
+  try { const ac = audio(), o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime + when;
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) {}
+}
+function sfxCorrect() { tone(660, .12, "square", .12); tone(880, .16, "square", .12, .09); tone(1320, .22, "square", .10, .18); }
+function sfxWrong() { tone(180, .25, "sawtooth", .14, 0, 90); tone(120, .3, "sawtooth", .10, .08, 60); }
+function sfxTick() { tone(520, .05, "triangle", .07); }
+function sfxFanfare() { [523, 659, 784, 1046].forEach((f, i) => tone(f, .25, "square", .11, i * .14)); }
+function sfxSmash() { tone(140, .12, "sawtooth", .12, 0, 70); }
+let clopTimer = 0;
+function sfxClop(dt, m) { clopTimer -= dt * m; if (clopTimer <= 0) { clopTimer = 260; tone(150 + rng() * 40, .045, "triangle", .05); } }
+
+/* ---- input ---- */
+const BIND = { Digit1: "lane0", Digit2: "lane1", Digit3: "lane2", Numpad1: "lane0", Numpad2: "lane1", Numpad3: "lane2", Space: "primary", Enter: "primary", KeyR: "restart" };
+let pendingCmds = [], pendingTaps = [];
+addEventListener("keydown", e => { const c = BIND[e.code]; if (c) { pendingCmds.push(c); e.preventDefault(); } });
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+canvas.addEventListener("pointerdown", e => { pendingTaps.push({ x: e.clientX, y: e.clientY }); audio(); e.preventDefault(); }, { passive: false });
+
+/* ---- canvas ---- */
+const DPR_CAP = 1.5; let W = 0, H = 0;
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, DPR_CAP);
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.style.width = W + "px"; canvas.style.height = H + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener("resize", resize); addEventListener("orientationchange", resize); resize();
+
+/* ---- constants ---- */
+const READ_MS = 1500, APPROACH_MS = 6500, HECKLE_MS = 2100, RESOLVE_MS = 1400, PTS_CORRECT = 7, PTS_BONUS_MAX = 3;
+
+/* ---- state ---- */
+const S = {
+  mode: "TITLE", rider: null, qIndex: -1, score: 0, correct: 0, t: 0,
+  boards: [], chosen: -1, wasCorrect: false, gained: 0, bonus: 0,
+  riderLane: 1, riderY: 0, riderYTarget: 0, bgScroll: 0, groundScroll: 0,
+  particles: [], banner: null, countdownStep: 0, attempt: 1, buttons: [], drawCalls: 0, speedMul: 1,
+};
+function currentQ() { return S.qIndex < 0 ? STR.warmup : STR.questions[S.qIndex]; }
+function laneCenterY(l) { const top = H * 0.30, bot = H * 0.86; return top + (bot - top) * (l + 0.5) / 3; }
+function riderX() { return W * 0.22; }
+
+const ROUTE = params.get("route"); let routeTapDone = false;
+function setMode(m) { S.mode = m; S.t = 0; S.buttons = []; routeTapDone = false; }
+function startRun(i) {
+  S.rider = i;
+  const key = "ws_attempt_" + STR.riders[i].id; let a = 1;
+  try { a = (parseInt(localStorage.getItem(key)) || 0) + 1; localStorage.setItem(key, a); } catch (e) {}
+  S.attempt = a; S.score = 0; S.correct = 0; S.qIndex = -1; S.riderLane = 1;
+  S.riderY = laneCenterY(1); S.riderYTarget = S.riderY; S.countdownStep = 0; setMode("COUNTDOWN");
+}
+function spawnBoards() {
+  const q = currentQ();
+  const bw = Math.min(W * 0.44, 320), bh = Math.min((H * 0.56) / 3 - 12, 124);
+  S.boards = q.options.map((text, lane) => ({ lane, x: W + 40, w: bw, h: bh, text, state: "run" }));
+  S.chosen = -1; setMode("APPROACH");
+}
+function resolve(lane) {
+  if (S.mode !== "APPROACH" || S.chosen !== -1) return;
+  const q = currentQ(); S.chosen = lane;
+  S.riderLane = lane; S.riderYTarget = laneCenterY(lane);
+  const remaining = Math.max(0, 1 - S.t / APPROACH_MS), isWarm = S.qIndex < 0;
+  S.wasCorrect = isWarm ? true : lane === q.answer;
+  if (S.wasCorrect && !isWarm) {
+    S.bonus = Math.min(PTS_BONUS_MAX, Math.floor(remaining * (PTS_BONUS_MAX + 1)));
+    S.gained = PTS_CORRECT + S.bonus; S.score += S.gained; S.correct++;
+  } else { S.gained = 0; S.bonus = 0; }
+  for (const b of S.boards) {
+    if (b.lane === lane) b.state = S.wasCorrect ? "break" : "hit";
+    else if (!isWarm && b.lane === q.answer) b.state = "reveal";
+  }
+  if (S.wasCorrect) { sfxCorrect(); sfxSmash(); burst(riderX() + 60, laneCenterY(lane), "#f4c542", 26); }
+  else { sfxWrong(); for (let i = 0; i < 10; i++) S.particles.push(dust(riderX() + 40, laneCenterY(lane))); }
+  S.banner = { text: S.wasCorrect ? pick(STR.correctBang) : pick(STR.wrongBang), color: S.wasCorrect ? "#2e7d32" : "#b3392b", t: 0 };
+  setMode("RESOLVE");
+}
+function timeoutQ() {
+  const q = currentQ(); S.chosen = -2; S.wasCorrect = false; S.gained = 0; S.bonus = 0;
+  if (S.qIndex >= 0) for (const b of S.boards) if (b.lane === q.answer) b.state = "reveal";
+  sfxWrong(); S.banner = { text: STR.timeoutBang, color: "#b3392b", t: 0 }; setMode("RESOLVE");
+}
+function nextQ() { S.qIndex++; if (S.qIndex >= STR.questions.length) { setMode("RESULTS"); sfxFanfare(); return; } setMode("HECKLE"); }
+function pick(a) { return a[Math.floor(rng() * a.length)]; }
+function burst(x, y, c, n) { for (let i = 0; i < n; i++) S.particles.push({ x, y, vx: (rng() - .5) * .5, vy: -rng() * .5 - .1, life: 700 + rng() * 500, color: c, size: 3 + rng() * 5, grav: .0012 }); }
+function dust(x, y) { return { x: x + (rng() - .5) * 30, y: y + (rng() - .5) * 30, vx: -.15 - rng() * .1, vy: -rng() * .08, life: 500 + rng() * 400, color: "#cdb27e", size: 4 + rng() * 6, grav: -.0001 }; }
+
+/* ---- update ---- */
+function update(dt) {
+  S.t += dt;
+  S.bgScroll = (S.bgScroll + dt * 0.02 * S.speedMul) % 1e7;
+  S.groundScroll = (S.groundScroll + dt * 0.18 * S.speedMul) % 1e7;
+  S.riderY += (S.riderYTarget - S.riderY) * Math.min(1, dt * 0.012);
+  for (const p of S.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += (p.grav || 0) * dt; p.life -= dt; }
+  S.particles = S.particles.filter(p => p.life > 0);
+  if (S.banner) { S.banner.t += dt; if (S.banner.t > 1300) S.banner = null; }
+  const playing = ["COUNTDOWN", "HECKLE", "READ", "APPROACH", "RESOLVE"].includes(S.mode);
+  S.speedMul = playing ? 1 : 0.35; if (playing) sfxClop(dt, 1);
+
+  const taps = pendingTaps; pendingTaps = []; const cmds = pendingCmds; pendingCmds = [];
+  for (const t of taps) for (const b of S.buttons) if (t.x >= b.x && t.x <= b.x + b.w && t.y >= b.y && t.y <= b.y + b.h) { handle(b.cmd); break; }
+  for (const c of cmds) handle(c);
+
+  switch (S.mode) {
+    case "COUNTDOWN": { const step = Math.floor(S.t / 700); if (step !== S.countdownStep) { S.countdownStep = step; if (step < STR.countdown.length) sfxTick(); } if (S.t > 700 * STR.countdown.length) setMode("HECKLE"); break; }
+    case "HECKLE": if (S.t > HECKLE_MS) setMode("READ"); break;
+    case "READ": if (S.t > READ_MS) spawnBoards(); break;
+    case "APPROACH": {
+      const prog = S.t / APPROACH_MS, targetX = riderX() + 30;
+      for (const b of S.boards) if (b.state === "run") b.x = (W + 40) - ((W + 40) - targetX) * prog;
+      if (ROUTE === "ref" && !routeTapDone && prog > 0.25) { routeTapDone = true; const q = currentQ(); resolve(S.qIndex < 0 ? 1 : q.answer); }
+      if (S.t >= APPROACH_MS) timeoutQ(); break;
+    }
+    case "RESOLVE": { for (const b of S.boards) { if (b.state === "break" || b.state === "hit") b.wob = (b.wob || 0) + dt; else b.x -= dt * 0.25; } if (S.t > RESOLVE_MS) nextQ(); break; }
+    case "RESULTS": if (ROUTE === "ref" && !routeTapDone) { routeTapDone = true; console.log("REF DONE score:", S.score, "correct:", S.correct, "code:", scoreCode(STR.riders[S.rider].name, S.score, S.attempt)); } break;
+  }
+}
+function handle(cmd) {
+  if (cmd.startsWith("lane") && S.mode === "APPROACH") { resolve(+cmd.slice(4)); return; }
+  switch (cmd) {
+    case "start": case "primary": if (S.mode === "TITLE") setMode("PICK"); break;
+    case "pick0": case "pick1": case "pick2": if (S.mode === "PICK") startRun(+cmd.slice(4)); break;
+    case "share": doShare(); break;
+    case "again": case "restart": if (S.mode === "RESULTS") startRun(S.rider); break;
+    case "verify": showVerify(true); break;
+  }
+}
+function doShare() {
+  const name = STR.riders[S.rider].name, code = scoreCode(name, S.score, S.attempt);
+  const text = STR.shareText.replace("{name}", name).replace("{score}", S.score).replace("{correct}", S.correct).replace("{attempt}", S.attempt).replace("{code}", code);
+  const base = CONFIG.WHATSAPP_NUMBER ? "https://wa.me/" + CONFIG.WHATSAPP_NUMBER + "?text=" : "https://wa.me/?text=";
+  open(base + encodeURIComponent(text), "_blank");
+}
+
+/* ---- render helpers ---- */
+let dc = 0;
+function di(...a) { ctx.drawImage(...a); dc++; }
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function text(t, x, y, size, color, align = "center", weight = 800, stroke = null) {
+  ctx.font = weight + " " + size + "px 'Trebuchet MS',system-ui,sans-serif"; ctx.textAlign = align; ctx.textBaseline = "middle";
+  if (stroke) { ctx.lineWidth = Math.max(3, size / 7); ctx.strokeStyle = stroke; ctx.lineJoin = "round"; ctx.strokeText(t, x, y); }
+  ctx.fillStyle = color; ctx.fillText(t, x, y); dc++;
+}
+function wrap(t, maxW, size, weight = 800) {
+  ctx.font = weight + " " + size + "px 'Trebuchet MS',system-ui,sans-serif";
+  const words = String(t).split(" "), lines = []; let line = "";
+  for (const w of words) { const test = line ? line + " " + w : w; if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = w; } else line = test; }
+  if (line) lines.push(line); return lines;
+}
+function button(label, cx, cy, w, h, cmd, bg = "#e8a33d", fg = "#3e2812") {
+  const x = cx - w / 2, y = cy - h / 2;
+  ctx.fillStyle = "#3e2812"; rr(x, y + 4, w, h, 14); ctx.fill();
+  ctx.fillStyle = bg; rr(x, y, w, h, 14); ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = "#3e2812"; rr(x, y, w, h, 14); ctx.stroke(); dc += 3;
+  text(label, cx, cy + 1, Math.min(20, h * 0.4), fg); S.buttons.push({ x, y, w, h, cmd });
+}
+function bob(period, amp) { return Math.sin(performance.now() / period * Math.PI * 2) * amp; }
+
+/* ---- world ---- */
+function drawWorld() {
+  ctx.fillStyle = "#bcd6d2"; ctx.fillRect(0, 0, W, H); dc++;
+  if (IMG.bg) { const bw = IMG.bg.width * (H * 0.80 / IMG.bg.height), bh = H * 0.80; let off = -(S.bgScroll % bw); for (let x = off; x < W; x += bw) di(IMG.bg, x, 0, bw, bh); }
+  else { ctx.fillStyle = "#d9b977"; ctx.fillRect(0, H * 0.3, W, H * 0.5); dc++; }
+  const gy = H * 0.80;
+  ctx.fillStyle = "#dfb86d"; ctx.fillRect(0, gy, W, H - gy); dc++;
+  ctx.fillStyle = "#c79c52"; let o2 = -(S.groundScroll % 90); for (let x = o2; x < W; x += 90) { ctx.beginPath(); ctx.ellipse(x + 30, gy + (H - gy) * 0.5, 26, 6, 0, 0, Math.PI * 2); ctx.fill(); dc++; }
+  ctx.fillStyle = "#3e2812"; ctx.fillRect(0, gy - 4, W, 4); dc++;
+}
+function drawRiderImg(key, cx, cy, size) {
+  const im = IMG[key];
+  if (im) { const r = im.width / im.height, w = size, h = size / r; di(im, cx - w / 2, cy - h / 2, w, h); }
+  else { ctx.fillStyle = "#888"; rr(cx - size / 2, cy - size / 2, size, size, 12); ctx.fill(); dc++; }
+}
+function drawRider() {
+  const id = STR.riders[S.rider].id, size = Math.min(W * 0.42, 230);
+  drawRiderImg(id, riderX(), S.riderY + bob(380, 6), size);
+  if (rng() < 0.3) S.particles.push(dust(riderX() - size * 0.32, S.riderY + size * 0.22));
+}
+function drawMammen(big = false) {
+  const size = big ? Math.min(W * 0.46, 250) : Math.min(W * 0.26, 140);
+  const cx = big ? W / 2 : W * 0.13, cy = (big ? H * 0.62 : H * 0.88) + bob(300, 4);
+  drawRiderImg("mammen", cx, cy, size);
+  return { cx, cy, size };
+}
+function bubble(t, x, y, maxW) {
+  const lines = wrap(t, maxW - 28, 15, 700);
+  const bw = Math.min(maxW, Math.max(...lines.map(l => ctx.measureText(l).width)) + 30), bh = lines.length * 19 + 22;
+  ctx.fillStyle = "#fffdf4"; rr(x, y - bh, bw, bh, 12); ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = "#3e2812"; rr(x, y - bh, bw, bh, 12); ctx.stroke(); dc += 2;
+  lines.forEach((l, i) => text(l, x + bw / 2, y - bh + 16 + i * 19, 15, "#3e2812", "center", 700));
+}
+function drawBoards() {
+  for (const b of S.boards) {
+    const cy = laneCenterY(b.lane); let x = b.x, rot = 0, alpha = 1;
+    if (b.state === "break") { alpha = Math.max(0, 1 - S.t / 500); rot = S.t / 300; }
+    if (b.state === "hit") rot = Math.sin(S.t / 60) * 0.08;
+    ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x + b.w / 2, cy); ctx.rotate(rot); ctx.translate(-(x + b.w / 2), -cy);
+    const im = IMG.board, bw = b.w, bh = im ? bw * (im.height / im.width) : b.h, by = cy - bh / 2;
+    if (im) di(im, x, by, bw, bh);
+    else { ctx.fillStyle = "#caa86a"; rr(x, cy - b.h / 2, bw, b.h, 8); ctx.fill(); dc++; }
+    if (b.state === "reveal") { ctx.lineWidth = 5; ctx.strokeStyle = "#2e7d32"; rr(x + 4, by + bh * 0.06, bw - 8, bh * 0.52, 10); ctx.stroke(); dc++; }
+    // text sits on the plank face (upper ~58% of the board image)
+    const faceCy = by + bh * 0.32, faceW = bw * 0.80;
+    const lines = wrap(b.text, faceW, 17, 800);
+    lines.forEach((l, i) => text(l, x + bw / 2, faceCy - (lines.length - 1) * 10 + i * 20, 17, "#3e2812", "center", 800));
+    ctx.restore();
+    if (S.mode === "APPROACH" && b.state === "run") S.buttons.push({ x: 0, y: cy - (H * 0.56 / 3) / 2, w: W, h: H * 0.56 / 3, cmd: "lane" + b.lane });
+  }
+}
+function drawParticles() { for (const p of S.particles) { ctx.globalAlpha = Math.max(0, Math.min(1, p.life / 400)); ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.size, p.size); dc++; } ctx.globalAlpha = 1; }
+function drawHUD() {
+  const q = currentQ();
+  const tag = S.qIndex < 0 ? STR.warmupTag : STR.questionTag + " " + (S.qIndex + 1) + " " + STR.of + " 10";
+  ctx.fillStyle = "rgba(62,40,18,.88)"; ctx.fillRect(0, 0, W, H * 0.21); dc++;
+  text(tag, W / 2, 22, 13, "#e8a33d", "center", 800);
+  wrap(q.q, W - 36, 20, 800).forEach((l, i) => text(l, W / 2, 48 + i * 25, 20, "#fbeecb", "center", 800));
+  text(STR.score + ": " + S.score, 14, 22, 14, "#fbeecb", "left", 800);
+  if (S.mode === "APPROACH") {
+    const rem = Math.max(0, 1 - S.t / APPROACH_MS);
+    ctx.fillStyle = "#5a3a1a"; ctx.fillRect(0, H * 0.21 - 8, W, 8); dc++;
+    ctx.fillStyle = rem > 0.33 ? "#7fb069" : "#e07a3f"; ctx.fillRect(0, H * 0.21 - 8, W * rem, 8); dc++;
+  }
+  if (S.banner) {
+    const k = Math.min(1, S.banner.t / 150);
+    ctx.save(); ctx.translate(W / 2, H * 0.26); ctx.scale(k, k);
+    text(S.banner.text, 0, 0, 34, S.banner.color, "center", 900, "#fffdf4");
+    if (S.gained > 0) text(STR.points.replace("{n}", S.gained) + (S.bonus ? "  " + STR.speedBonus.replace("{n}", S.bonus) : ""), 0, 34, 18, "#2e7d32", "center", 900, "#fffdf4");
+    ctx.restore();
+  }
+}
+function render() {
+  dc = 0; S.buttons = []; drawWorld();
+  switch (S.mode) {
+    case "TITLE":
+      drawMammen(true);
+      text(STR.title, W / 2, H * 0.15, Math.min(44, W * 0.085), "#3e2812", "center", 900, "#fffdf4");
+      text(STR.subtitle, W / 2, H * 0.22, 16, "#5a3a1a", "center", 700);
+      button(STR.tapToStart, W / 2, H * 0.82, Math.min(W * 0.7, 300), 58, "start");
+      text(STR.verifyLink, W / 2, H * 0.95, 13, "#5a3a1a", "center", 700);
+      S.buttons.push({ x: W / 2 - 80, y: H * 0.95 - 18, w: 160, h: 36, cmd: "verify" });
+      break;
+    case "PICK":
+      text(STR.pickRider, W / 2, H * 0.08, 26, "#3e2812", "center", 900, "#fffdf4");
+      STR.riders.forEach((r, i) => {
+        const cy = H * (0.24 + i * 0.235), ch = H * 0.195, cw = Math.min(W * 0.9, 430), cx = W / 2 - cw / 2;
+        ctx.fillStyle = "#fffdf4"; rr(cx, cy - ch / 2, cw, ch, 16); ctx.fill();
+        ctx.lineWidth = 4; ctx.strokeStyle = "#3e2812"; rr(cx, cy - ch / 2, cw, ch, 16); ctx.stroke(); dc += 2;
+        drawRiderImg(r.id, cx + ch * 0.6, cy, ch * 0.95);
+        text(r.name.toUpperCase(), cx + ch * 1.15, cy - 14, 22, "#3e2812", "left", 900);
+        wrap(r.blurb, cw - ch * 1.15 - 20, 13, 700).forEach((l, j) => text(l, cx + ch * 1.15, cy + 10 + j * 17, 13, "#5a3a1a", "left", 700));
+        S.buttons.push({ x: cx, y: cy - ch / 2, w: cw, h: ch, cmd: "pick" + i });
+      });
+      break;
+    case "COUNTDOWN":
+      drawRider(); drawMammen();
+      text(STR.countdown[Math.min(S.countdownStep, STR.countdown.length - 1)], W / 2, H * 0.45, 80, "#e07a3f", "center", 900, "#fffdf4");
+      break;
+    case "HECKLE": {
+      drawRider(); const m = drawMammen();
+      bubble(STR.heckles[Math.max(0, Math.min(STR.heckles.length - 1, S.qIndex + 1))], Math.min(m.cx, W * 0.32), m.cy - m.size * 0.4, W * 0.6);
+      drawHUD(); break;
+    }
+    case "READ": case "APPROACH": case "RESOLVE":
+      drawRider(); drawMammen(); drawBoards(); drawParticles(); drawHUD(); break;
+    case "RESULTS": {
+      drawMammen(true);
+      const name = STR.riders[S.rider].name, code = scoreCode(name, S.score, S.attempt);
+      const rank = STR.ranks.find(r => S.score >= r.min).label;
+      ctx.fillStyle = "rgba(62,40,18,.9)"; rr(W * 0.05, H * 0.05, W * 0.9, H * 0.48, 18); ctx.fill(); dc++;
+      text(STR.resultsTitle, W / 2, H * 0.11, 20, "#e8a33d", "center", 900);
+      text(name.toUpperCase(), W / 2, H * 0.17, 26, "#fbeecb", "center", 900);
+      text(S.score + " " + STR.outOf, W / 2, H * 0.27, 52, "#f4c542", "center", 900);
+      text(STR.correctCount.replace("{n}", S.correct), W / 2, H * 0.35, 16, "#fbeecb", "center", 700);
+      text(rank, W / 2, H * 0.42, 20, "#7fb069", "center", 900);
+      text(STR.attempt.replace("{n}", S.attempt) + "  \u00b7  " + STR.codeLabel + ": " + code, W / 2, H * 0.485, 14, "#d8c39a", "center", 700);
+      button(STR.shareBtn, W / 2, H * 0.66, Math.min(W * 0.88, 380), 60, "share", "#2e7d32", "#fffdf4");
+      button(STR.playAgain, W / 2, H * 0.78, Math.min(W * 0.6, 260), 50, "again");
+      drawParticles();
+      if (rng() < 0.2 && S.score >= 70) burst(rng() * W, H * 0.08, ["#f4c542", "#e07a3f", "#7fb069"][Math.floor(rng() * 3)], 4);
+      break;
+    }
+  }
+  S.drawCalls = dc;
+}
+
+/* ---- verify overlay ---- */
+const Vd = document.getElementById("verify");
+function showVerify(s) { Vd.style.display = s ? "block" : "none"; }
+(function initVerify() {
+  const set = (id, v) => document.getElementById(id).textContent = v;
+  set("vtitle", STR.verifyTitle); set("vhint", STR.verifyHint); set("lname", STR.verifyName);
+  set("lscore", STR.verifyScore); set("lattempt", STR.verifyAttempt); set("lcode", STR.verifyCode);
+  set("vcheck", STR.verifyBtn); set("vback", STR.back);
+  document.getElementById("vcheck").onclick = () => {
+    const n = document.getElementById("vname").value, s = parseInt(document.getElementById("vscore").value) || 0,
+      a = parseInt(document.getElementById("vattempt").value) || 1, c = document.getElementById("vcode").value.trim().toUpperCase();
+    document.getElementById("vres").textContent = scoreCode(n, s, a) === c ? STR.verifyOk : STR.verifyBad;
+  };
+  document.getElementById("vback").onclick = () => showVerify(false);
+})();
+
+/* ---- loop ---- */
+const STEP = 1000 / 60; let acc = 0, last = performance.now(), paused = false, frames = 0, fpsAt = last;
+addEventListener("blur", () => paused = true);
+addEventListener("focus", () => { paused = false; last = performance.now(); });
+const dev = params.has("dev"); if (dev) document.getElementById("dev").style.display = "block";
+function frame(now) {
+  requestAnimationFrame(frame); if (paused) return;
+  acc += now - last; last = now; acc = Math.min(acc, 250);
+  while (acc >= STEP) { update(STEP); acc -= STEP; }
+  render();
+  if (dev) { frames++; if (now - fpsAt >= 500) { document.getElementById("dev").textContent = Math.round(frames * 1000 / (now - fpsAt)) + " fps \u00b7 " + S.drawCalls + " draw ops" + (assetsMissing.length ? " \u00b7 MISSING " + assetsMissing.length : ""); frames = 0; fpsAt = now; } }
+}
+loadAssets().then(() => requestAnimationFrame(frame));
+</script>
+</body>
+</html>
